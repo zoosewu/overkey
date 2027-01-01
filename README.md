@@ -1,6 +1,14 @@
-# overkey
+# Overkey
 
-給 OBS 用的 Windows 鍵盤、滑鼠、搖桿 overlay。免安裝、背景透明，不需要瀏覽器來源或色鍵。
+繁體中文 | [English](README.en.md)
+
+給實況主的 OBS 鍵盤、滑鼠、搖桿 overlay：免安裝、背景透明，不需要瀏覽器來源或色鍵。
+
+![設定視窗](docs/screenshots/01-editor.png)
+
+## 安裝
+
+支援 Windows 10（1903 以上）與 11（x64），介面是繁體中文。從 [Releases](https://github.com/zoosewu/overkey/releases/latest) 下載 `overkey-windows-x64.zip`，解壓縮到可以寫入的資料夾（不要放在 Program Files）。
 
 - `overkey.exe`：overlay 本體，直播時只需要它。
 - `overkey-editor.exe`：設定視窗，用完即可關閉，要和本體放在同一個資料夾。
@@ -40,6 +48,10 @@ overlay 可以被遊戲或其他視窗蓋住，OBS 仍然擷取得到。
 
 設定存在 `overkey.ini`，版面存在 `layouts` 資料夾，都在 exe 旁邊，也可以手動編輯。版面檔格式見 [`src/layout.rs`](src/layout.rs)。
 
+## 更新
+
+設定視窗每天檢查一次更新，有新功能時在右下角提示；按「更新」才會下載，驗證簽章後換上，設定與版面不變。「關於」可以手動檢查或關閉自動檢查。檢查只從 GitHub 讀取版本資訊與作者的專案清單，不送出任何使用者資料。overlay 本體不連網。
+
 ## 搖桿
 
 支援 Xbox、PS5（DualSense）與 Switch Pro，USB 與藍牙都可以，接上就能用。同一種搖桿接了兩支時，會一起顯示在同一個圖上。
@@ -62,3 +74,7 @@ cargo build --release
 ## 素材
 
 圖示由 [`assets/icon.py`](assets/icon.py) 產生。搖桿外形是自行繪製的。滑鼠外形取自 [Kenney「Input Prompts」](https://kenney.nl/assets/input-prompts)，CC0 授權。
+
+## 授權
+
+本專案以 [AGPL-3.0](LICENSE) 授權。如需以 AGPL-3.0 以外的條款使用（例如閉源的商業產品），可另外取得商業授權，請透過 [GitHub Issues](https://github.com/zoosewu/overkey/issues) 聯絡。
