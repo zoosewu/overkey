@@ -337,7 +337,7 @@ fn draw_key(idle: &mut Image, pressed: &mut Image, rect: Rect, key: &Key, look: 
         };
         let [left, top, right, bottom, _] = face.0;
         let center = (top + bottom) / 2.0;
-        let text = text_mask(&key.label, rect.w, rect.h, center, unit * size.text(), [right - left, bottom - top]);
+        let text = text_mask(&key.label, rect.w, rect.h, [w / 2.0, center], unit * size.text(), [right - left, bottom - top]);
         for y in 0..rect.h {
             let surface = if look.style == Style::Keycap {
                 let t = ((y as f32 - top) / (bottom - top).max(1.0)).clamp(0.0, 1.0);
@@ -379,7 +379,7 @@ fn draw_device(
         // 先換算成像素座標再描邊，長寬比例改變時線條粗細仍一致。
         let path = region.placed(&place);
         let area = pixel_bounds(&path, unit).overlap(rect);
-        let layer = Layer { path: &path, area, glyph: region.glyph, look, unit, text: size.text() };
+        let layer = Layer { path: &path, area, glyph: region.glyph, look, unit, text: size.text(), letters: region.placed_text(&place, &path), sinks: !matches!(region.role, Role::Trigger(_)) };
         let (fill, ink) = look.idle(key.paint(i));
         let idle_paint = Ink { fill: color(fill), ink: color(ink), pressed: false };
         let lit_paint = Ink { fill: color(c.pressed_key), ink: color(c.pressed_text), pressed: true };
@@ -403,7 +403,7 @@ fn draw_device(
                     .post_translate(center.0, center.1);
                 let cap = path.clone().transform(shrink).expect("內建路徑可縮放");
                 let cap_area = pixel_bounds(&cap, unit).overlap(rect);
-                let cap_layer = Layer { path: &cap, area: cap_area, ..layer };
+                let cap_layer = Layer { path: &cap, area: cap_area, letters: cap.bounds(), ..layer };
                 let sprite = |ink| {
                     let mut image = Image::new(cap_area.w, cap_area.h);
                     cap_layer.draw(&mut image, [cap_area.x, cap_area.y], ink);
@@ -474,6 +474,10 @@ struct Layer<'a> {
     unit: f32,
     /// 文字要放大幾倍才和沒有縮放時一樣大。
     text: f32,
+    /// 文字的範圍。
+    letters: tiny_skia::Rect,
+    /// 按下時頂面是否下沉。扳機依深度填色，下沉的話兩半會對不上。
+    sinks: bool,
 }
 
 impl Layer<'_> {
@@ -506,7 +510,7 @@ impl Layer<'_> {
         let bounds = self.path.bounds();
         // 小按鈕的側面與下沉幅度跟著縮小。
         let depth = self.unit.min(bounds.width().min(bounds.height()));
-        let travel = if pressed { depth * 0.05 } else { 0.0 };
+        let travel = if pressed && self.sinks { depth * 0.05 } else { 0.0 };
         // 與按鍵相同的比例：上緣與側邊窄、下緣寬，按下時頂面下沉。
         let (body, face) = match self.look.style {
             Style::Keycap => {
@@ -519,13 +523,15 @@ impl Layer<'_> {
             Style::Flat => (shape.fill(0.0), Vec::new()),
             Style::Outline => (shape.fill(0.0), shape.stroke(line_width(self.unit), 0.0)),
         };
-        let center = (bounds.top() + bounds.bottom()) / 2.0 - self.area.y as f32
+        let letters = self.letters;
+        let middle = (letters.left() + letters.right()) / 2.0 - self.area.x as f32;
+        let center = (letters.top() + letters.bottom()) / 2.0 - self.area.y as f32
             + if self.look.style == Style::Keycap { travel - depth * 0.0475 } else { 0.0 };
         // 字級隨部位的高度，不隨整支搖桿的大小。
-        let letter = bounds.height().min(bounds.width()) * 1.5 * self.text;
+        let letter = letters.height().min(letters.width()) * 1.5 * self.text;
         // 圓形按鈕的四角沒有空間。
-        let room = [bounds.width() * 0.85, bounds.height() * 0.85];
-        let text = text_mask(self.glyph, self.area.w, self.area.h, center, letter, room);
+        let room = [letters.width() * 0.85, letters.height() * 0.85];
+        let text = text_mask(self.glyph, self.area.w, self.area.h, [middle, center], letter, room);
         let mut touched = vec![false; body.len()];
         let width = self.area.w;
         self.each_pixel(image, origin, |i, pixel| {
@@ -590,8 +596,8 @@ fn overlap(mut a: Vec<f32>, b: &[f32]) -> Vec<f32> {
     a
 }
 
-/// 單行文字的覆蓋率，水平置中、垂直以 `center` 為中心；放不進 `room`（寬、高）時才縮小字級。
-fn text_mask(label: &str, w: usize, h: usize, center: f32, unit: f32, room: [f32; 2]) -> Vec<f32> {
+/// 單行文字的覆蓋率，以 `center` 為中心；放不進 `room`（寬、高）時才縮小字級。
+fn text_mask(label: &str, w: usize, h: usize, center: [f32; 2], unit: f32, room: [f32; 2]) -> Vec<f32> {
     let text: Vec<u16> = label.encode_utf16().collect();
     if text.is_empty() || w == 0 || h == 0 {
         return vec![0.0; w * h];
@@ -627,8 +633,8 @@ fn text_mask(label: &str, w: usize, h: usize, center: f32, unit: f32, room: [f32
             DeleteObject(font);
             font = smaller;
         }
-        let top = (center * scale) as i32 - extent.cy / 2;
-        TextOutW(dc, (bw - extent.cx) / 2, top, text.as_ptr(), len);
+        let top = (center[1] * scale) as i32 - extent.cy / 2;
+        TextOutW(dc, ((center[0] * scale * 2.0) as i32 - extent.cx) / 2, top, text.as_ptr(), len);
         GdiFlush();
 
         let source = std::slice::from_raw_parts(bits, (bw * bh) as usize);

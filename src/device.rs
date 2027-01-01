@@ -28,6 +28,8 @@ pub struct Region {
     pub role: Role,
     /// 設定視窗裡對應按鈕的範圍（左、上、寬、高）；沒有指定時依外形決定。
     button: Option<[f32; 4]>,
+    /// 文字的範圍；沒有指定時是整個外形。
+    text: Option<[f32; 4]>,
 }
 
 pub enum Shape {
@@ -36,6 +38,8 @@ pub enum Shape {
     Mouse(&'static str),
     /// 圓心與半徑。
     Circle(f32, f32, f32),
+    /// 十字鍵的一邊：十字中心與方向。
+    Arm([f32; 2], [f32; 2]),
     /// 左、上、寬、高、圓角半徑。
     Round(f32, f32, f32, f32, f32),
 }
@@ -108,7 +112,7 @@ pub const AXES: usize = 6;
 const LEFT_TRIGGER: usize = 4;
 
 const fn region(name: &'static str, label: &'static str, glyph: &'static str, shape: Shape, role: Role) -> Region {
-    Region { name, label, glyph, shape, role, button: None }
+    Region { name, label, glyph, shape, role, button: None, text: None }
 }
 
 impl Region {
@@ -117,10 +121,23 @@ impl Region {
         self
     }
 
+    const fn text(mut self, text: [f32; 4]) -> Self {
+        self.text = Some(text);
+        self
+    }
+
+    /// 放進 `place` 後文字的範圍。
+    pub fn placed_text(&self, place: &Place, path: &Path) -> Rect {
+        let Some([x, y, w, h]) = self.text else { return path.bounds() };
+        let ([left, top], [right, bottom]) = (place.stretch([x, y]), place.stretch([x + w, y + h]));
+        Rect::from_ltrb(left, top, right, bottom).unwrap_or(path.bounds())
+    }
+
     fn path(&self) -> Path {
         match self.shape {
             Shape::Path(data) | Shape::Mouse(data) => parse(data, |p| p),
             Shape::Circle(x, y, r) => PathBuilder::from_circle(x, y, r).expect("內建路徑"),
+            Shape::Arm(center, toward) => arm(center, toward, 1.0, ARM_CORNER),
             Shape::Round(x, y, w, h, r) => rounded(x, y, w, h, r),
         }
     }
@@ -133,6 +150,10 @@ impl Region {
             Shape::Circle(x, y, r) => {
                 let [x, y] = place.stretch([x, y]);
                 PathBuilder::from_circle(x, y, r * place.even()).expect("內建路徑")
+            }
+            Shape::Arm(center, toward) => {
+                let corner = (ARM_CORNER * place.corner).min(ARM_WIDTH / 2.0 * place.even());
+                arm(place.stretch(center), toward, place.even(), corner)
             }
             Shape::Round(x, y, w, h, r) => {
                 let map = |p| if place.is_mouse { place.extend(p) } else { place.stretch(p) };
@@ -196,6 +217,39 @@ impl Device {
     }
 }
 
+const ARM_WIDTH: f32 = 8.0;
+const ARM_CORNER: f32 = 1.5;
+
+/// 外側兩角是圓角，內側收成直角的尖端，四邊剛好拼成十字。
+fn arm([x, y]: [f32; 2], [dx, dy]: [f32; 2], scale: f32, corner: f32) -> Path {
+    const LENGTH: f32 = 12.0;
+    /// 尖端離十字中心的距離，決定四邊之間的縫。
+    const TIP: f32 = 0.9;
+    let half = ARM_WIDTH / 2.0 * scale;
+    let (far, tip) = (LENGTH * scale, TIP * scale);
+    // `along` 沿著方向、`side` 垂直於方向。
+    let at = |along: f32, side: f32| (x + dx * along - dy * side, y + dy * along + dx * side);
+    let mut b = PathBuilder::new();
+    let (px, py) = at(tip, 0.0);
+    b.move_to(px, py);
+    for side in [-half, half] {
+        let (shoulder, before, edge, after) =
+            (at(tip + half, side), at(far - corner, side), at(far, side), at(far, side - corner.copysign(side)));
+        let curve = |b: &mut PathBuilder, to: (f32, f32)| b.quad_to(edge.0, edge.1, to.0, to.1);
+        if side < 0.0 {
+            b.line_to(shoulder.0, shoulder.1);
+            b.line_to(before.0, before.1);
+            curve(&mut b, after);
+        } else {
+            b.line_to(after.0, after.1);
+            curve(&mut b, before);
+            b.line_to(shoulder.0, shoulder.1);
+        }
+    }
+    b.close();
+    b.finish().expect("內建路徑")
+}
+
 fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
     // 以四段三次曲線近似圓角。
     let k = r * 0.5523;
@@ -244,7 +298,7 @@ fn parse(data: &str, map: impl Fn([f32; 2]) -> [f32; 2]) -> Path {
 }
 
 use Role::{Base, Button, Plain, Stick, Trigger, Wheel};
-use Shape::{Circle, Mouse, Path as Outline, Round};
+use Shape::{Arm, Circle, Mouse, Path as Outline, Round};
 
 pub static DEVICES: [Device; 4] = [
     Device { name: "Mouse", code: keys::MOUSE, label: "滑鼠", unit: [4.0 / 45.0, 5.0 / 44.0], regions: &MOUSE },
@@ -268,23 +322,24 @@ const BODY_BUTTON: [f32; 4] = [50.0, 81.0, 50.0, 15.0];
 
 /// 十字鍵的一個方向；`x`、`y` 是十字中心。
 const fn dpad(pad: u16, direction: u16, x: f32, y: f32) -> Region {
-    let (name, label, glyph, shape) = match direction {
-        pad::UP => ("Up", "十字鍵上", "↑", Round(x - 4.0, y - 12.0, 8.0, 7.8, 1.5)),
-        pad::DOWN => ("Down", "十字鍵下", "↓", Round(x - 4.0, y + 4.2, 8.0, 7.8, 1.5)),
-        pad::LEFT => ("Left", "十字鍵左", "←", Round(x - 12.0, y - 4.0, 7.8, 8.0, 1.5)),
-        _ => ("Right", "十字鍵右", "→", Round(x + 4.2, y - 4.0, 7.8, 8.0, 1.5)),
+    let (name, label, glyph, [dx, dy]) = match direction {
+        pad::UP => ("Up", "十字鍵上", "↑", [0.0, -1.0]),
+        pad::DOWN => ("Down", "十字鍵下", "↓", [0.0, 1.0]),
+        pad::LEFT => ("Left", "十字鍵左", "←", [-1.0, 0.0]),
+        _ => ("Right", "十字鍵右", "→", [1.0, 0.0]),
     };
-    region(name, label, glyph, shape, Button(pad + direction))
+    region(name, label, glyph, Arm([x, y], [dx, dy]), Button(pad + direction))
+        .at([x + dx * 8.1 - 4.5, y + dy * 8.1 - 4.5, 9.0, 9.0])
 }
 
 #[rustfmt::skip]
 static XBOX: [Region; 18] = {
     const P: u16 = PAD_CODES[0];
     [
-        region("LT", "LT", "LT", Round(28.0, 0.0, 26.0, 11.0, 4.0), Trigger(LEFT_TRIGGER)),
-        region("RT", "RT", "RT", Round(96.0, 0.0, 26.0, 11.0, 4.0), Trigger(LEFT_TRIGGER + 1)),
-        region("LB", "LB", "LB", Round(23.0, 12.5, 34.0, 8.5, 3.5), Button(P + pad::LB)),
-        region("RB", "RB", "RB", Round(93.0, 12.5, 34.0, 8.5, 3.5), Button(P + pad::RB)),
+        region("LT", "LT", "LT", Outline("M52.5 11.7 L42 11.7 C35.11 11.7 29.71 12.74 25.31 14.74 C25.91 7.74 27.5 0 34.5 0 L46 0 C50.5 0 53 4 54 9.7 Q54.1 11.7 52.5 11.7"), Trigger(LEFT_TRIGGER)).at([26.3, 0.0, 27.8, 11.0]),
+        region("RT", "RT", "RT", Outline("M97.5 11.7 L108 11.7 C114.89 11.7 120.29 12.74 124.69 14.74 C124.09 7.74 122.5 0 115.5 0 L104 0 C99.5 0 97 4 96 9.7 Q95.9 11.7 97.5 11.7"), Trigger(LEFT_TRIGGER + 1)).at([95.9, 0.0, 27.8, 11.0]),
+        region("LB", "LB", "LB", Outline("M60 20.8 L42 20.8 C32.71 20.8 26.81 22.88 22.61 27.98 Q18.79 26.8 18.18 21.83 C23.56 16.19 30.8 13.4 42 13.4 L58.4 13.4 Q61 13.4 61 16 L61 19.8 Q61 20.8 60 20.8"), Button(P + pad::LB)).at([31.0, 12.5, 28.0, 8.5]).text([33.0, 10.1, 20.0, 14.0]),
+        region("RB", "RB", "RB", Outline("M90 20.8 L108 20.8 C117.29 20.8 123.19 22.88 127.39 27.98 Q131.21 26.8 131.82 21.83 C126.44 16.19 119.2 13.4 108 13.4 L91.6 13.4 Q89 13.4 89 16 L89 19.8 Q89 20.8 90 20.8"), Button(P + pad::RB)).at([91.0, 12.5, 28.0, 8.5]).text([97.0, 10.1, 20.0, 14.0]),
         region("Body", "外殼", "", Outline("M42 22.5 L108 22.5 C120 22.5 126 26 130 36 C138 56 146 78 146 89 C146 99 137 102 129 96 C119 88 114 77 102 77 L48 77 C36 77 31 88 21 96 C13 102 4 99 4 89 C4 78 12 56 20 36 C24 26 30 22.5 42 22.5"), Base).at(BODY_BUTTON),
         region("LS", "左搖桿", "LS", Circle(41.0, 42.0, 12.0), Stick(P + pad::LS, 0)),
         region("RS", "右搖桿", "RS", Circle(92.0, 62.0, 12.0), Stick(P + pad::RS, 2)),
@@ -303,12 +358,12 @@ static XBOX: [Region; 18] = {
 static PS5: [Region; 20] = {
     const P: u16 = PAD_CODES[1];
     [
-        region("L2", "L2", "L2", Round(21.0, 0.0, 26.0, 11.0, 4.0), Trigger(LEFT_TRIGGER)),
-        region("R2", "R2", "R2", Round(103.0, 0.0, 26.0, 11.0, 4.0), Trigger(LEFT_TRIGGER + 1)),
-        region("L1", "L1", "L1", Round(18.0, 12.5, 32.0, 7.5, 3.5), Button(P + pad::LB)),
-        region("R1", "R1", "R1", Round(100.0, 12.5, 32.0, 7.5, 3.5), Button(P + pad::RB)),
+        region("L2", "L2", "L2", Outline("M43 10.7 L38 10.7 C30.92 10.7 25.2 11.57 20.54 13.49 C21.14 6.49 20.5 0 27.5 0 L37.5 0 C42 0 43.5 4 44.5 8.7 Q44.6 10.7 43 10.7"), Trigger(LEFT_TRIGGER)).at([21.5, 0.0, 23.1, 11.0]),
+        region("R2", "R2", "R2", Outline("M107 10.7 L112 10.7 C119.08 10.7 124.8 11.57 129.46 13.49 C128.86 6.49 129.5 0 122.5 0 L112.5 0 C108 0 106.5 4 105.5 8.7 Q105.4 10.7 107 10.7"), Trigger(LEFT_TRIGGER + 1)).at([105.4, 0.0, 23.1, 11.0]),
+        region("L1", "L1", "L1", Outline("M47 19.8 L38 19.8 C29.57 19.8 23.49 21.08 19.08 24.92 Q15.76 23.46 15.64 18.2 C21.04 14.15 28.2 12.4 38 12.4 L45.4 12.4 Q48 12.4 48 15 L48 18.8 Q48 19.8 47 19.8"), Button(P + pad::LB)).at([27.0, 12.5, 19.0, 8.5]).text([25.0, 9.4, 20.0, 14.0]),
+        region("R1", "R1", "R1", Outline("M103 19.8 L112 19.8 C120.43 19.8 126.51 21.08 130.92 24.92 Q134.24 23.46 134.36 18.2 C128.96 14.15 121.8 12.4 112 12.4 L104.6 12.4 Q102 12.4 102 15 L102 18.8 Q102 19.8 103 19.8"), Button(P + pad::RB)).at([104.0, 12.5, 19.0, 8.5]).text([105.0, 9.4, 20.0, 14.0]),
         region("Body", "外殼", "", Outline("M38 21.5 L112 21.5 C124 21.5 131 24 135 34 C143 56 148 78 147 89 C146 99 136 102 129 94 C121 85 117 79 108 79 L42 79 C33 79 29 85 21 94 C14 102 4 99 3 89 C2 78 7 56 15 34 C19 24 26 21.5 38 21.5"), Base).at(BODY_BUTTON),
-        region("Touchpad", "觸控板", "", Round(51.0, 24.5, 48.0, 22.0, 4.0), Button(P + pad::TOUCHPAD)),
+        region("Touchpad", "觸控板", "", Outline("M51.5 23.5 L98.5 23.5 Q101 23.5 100.6 26 L97.9 43.5 Q97.3 47 94 47 L56 47 Q52.7 47 52.1 43.5 L49.4 26 Q49 23.5 51.5 23.5"), Button(P + pad::TOUCHPAD)),
         region("Create", "Create", "", Round(43.5, 25.5, 4.5, 9.0, 2.2), Button(P + pad::BACK)).at([41.0, 24.5, 9.0, 11.0]),
         region("Options", "Options", "", Round(102.0, 25.5, 4.5, 9.0, 2.2), Button(P + pad::START)).at([100.0, 24.5, 9.0, 11.0]),
         region("L3", "左搖桿", "L3", Circle(53.0, 63.0, 12.0), Stick(P + pad::LS, 0)),
@@ -327,10 +382,10 @@ static PS5: [Region; 20] = {
 static SWITCH_PRO: [Region; 19] = {
     const P: u16 = PAD_CODES[2];
     [
-        region("ZL", "ZL", "ZL", Round(29.0, 0.0, 26.0, 10.0, 4.0), Trigger(LEFT_TRIGGER)),
-        region("ZR", "ZR", "ZR", Round(95.0, 0.0, 26.0, 10.0, 4.0), Trigger(LEFT_TRIGGER + 1)),
-        region("L", "L", "L", Round(24.0, 11.5, 34.0, 7.5, 3.5), Button(P + pad::LB)),
-        region("R", "R", "R", Round(92.0, 11.5, 34.0, 7.5, 3.5), Button(P + pad::RB)),
+        region("ZL", "ZL", "ZL", Outline("M53.5 10.75 L43.99 10.75 C38.5 11.26 33.79 12.25 29.73 13.7 C30.33 6.7 28.5 0 35.5 0 L47 0 C51.5 0 54 4 55 8.75 Q55.1 10.75 53.5 10.75"), Trigger(LEFT_TRIGGER)).at([29.5, 0.0, 25.6, 11.0]),
+        region("ZR", "ZR", "ZR", Outline("M96.5 10.75 L106.01 10.75 C111.5 11.26 116.21 12.25 120.27 13.7 C119.67 6.7 121.5 0 114.5 0 L103 0 C98.5 0 96 4 95 8.75 Q94.9 10.75 96.5 10.75"), Trigger(LEFT_TRIGGER + 1)).at([94.9, 0.0, 25.6, 11.0]),
+        region("L", "L", "L", Outline("M59 19.81 L44.84 19.81 C36.47 20.59 30.2 22.6 25.49 26.07 Q22.37 24.52 22.45 19.17 C27.89 15.58 34.92 13.31 44.15 12.44 L57.4 12.44 Q60 12.44 60 15.04 L60 18.81 Q60 19.81 59 19.81"), Button(P + pad::LB)).at([33.8, 12.5, 24.2, 8.5]).text([33.0, 11.9, 20.0, 8.75]),
+        region("R", "R", "R", Outline("M91 19.81 L105.16 19.81 C113.53 20.59 119.8 22.6 124.51 26.07 Q127.63 24.52 127.55 19.17 C122.11 15.58 115.08 13.31 105.85 12.44 L92.6 12.44 Q90 12.44 90 15.04 L90 18.81 Q90 19.81 91 19.81"), Button(P + pad::RB)).at([92.0, 12.5, 24.2, 8.5]).text([97.0, 11.9, 20.0, 8.75]),
         region("Body", "外殼", "", Outline("M45 21.5 C58 20 92 20 105 21.5 C121 23 129 29 133 42 C139 61 144 78 143 88 C142 99 131 102 124 93 C116 82 112 77 102 77 L48 77 C38 77 34 82 26 93 C19 102 8 99 7 88 C6 78 11 61 17 42 C21 29 29 23 45 21.5"), Base).at(BODY_BUTTON),
         region("LS", "左搖桿", "LS", Circle(38.0, 42.0, 12.0), Stick(P + pad::LS, 0)),
         region("RS", "右搖桿", "RS", Circle(91.0, 62.0, 12.0), Stick(P + pad::RS, 2)),
