@@ -7,7 +7,7 @@ mod resizer;
 use gamepad::Pad;
 use input::Event;
 use overkey::{
-    EDITOR_TITLE, app_icon,
+    APP_NAME, EDITOR_TITLE, OVERLAY_TITLE, app_icon,
     config::{self, Config},
     device::AXES,
     keys::{self, PAD_CODES},
@@ -318,7 +318,7 @@ impl App {
 
 fn main() {
     unsafe {
-        let mutex = CreateMutexW(std::ptr::null(), 0, w!("Local\\overkey"));
+        let mutex = CreateMutexW(std::ptr::null(), 0, wide(format!("Local\\{OVERLAY_TITLE}")).as_ptr());
         if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
             if let Some(layout) = std::env::args().nth(1) {
                 request_layout(&layout);
@@ -330,9 +330,10 @@ fn main() {
 
         let instance = GetModuleHandleW(std::ptr::null());
         let icon = app_icon(SM_CXSMICON);
+        let title = wide(OVERLAY_TITLE);
         let class = WNDCLASSW {
             hInstance: instance,
-            lpszClassName: w!("overkey"),
+            lpszClassName: title.as_ptr(),
             lpfnWndProc: Some(wndproc),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hIcon: icon,
@@ -342,8 +343,8 @@ fn main() {
         // NOACTIVATE 讓它不搶焦點、不出現在工作列；不能用 TOOLWINDOW，OBS 的視窗清單會略過。
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_NOACTIVATE,
-            w!("overkey"),
-            w!("overkey"),
+            title.as_ptr(),
+            title.as_ptr(),
             WS_POPUP,
             0, 0, 0, 0,
             null_mut(), null_mut(), instance, std::ptr::null(),
@@ -378,8 +379,9 @@ fn main() {
 /// 請執行中的 overkey 切換版面；`overkey.exe 版面名稱` 與 OBS 腳本都走這裡。
 fn request_layout(layout: &str) {
     let data = COPYDATASTRUCT { dwData: COPY_LAYOUT, cbData: layout.len() as u32, lpData: layout.as_ptr() as _ };
+    let title = wide(OVERLAY_TITLE);
     unsafe {
-        let hwnd = FindWindowW(w!("overkey"), w!("overkey"));
+        let hwnd = FindWindowW(title.as_ptr(), title.as_ptr());
         SendMessageTimeoutW(hwnd, WM_COPYDATA, 0, &raw const data as LPARAM, SMTO_ABORTIFHUNG, 1000, null_mut());
     }
 }
@@ -612,7 +614,7 @@ fn tray(hwnd: HWND, icon: HICON, action: NOTIFY_ICON_MESSAGE) {
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = WM_TRAY;
         data.hIcon = icon;
-        for (to, from) in data.szTip.iter_mut().zip(wide("Overkey")) {
+        for (to, from) in data.szTip.iter_mut().zip(wide(APP_NAME)) {
             *to = from;
         }
         Shell_NotifyIconW(action, &data);

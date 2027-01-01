@@ -11,7 +11,7 @@ mod updater;
 use canvas::{Canvas, STEP};
 use eframe::egui::{self, Button, Color32, DragValue, Key as Shortcut, Modifiers, RichText, Sense, Stroke, vec2};
 use overkey::{
-    EDITOR_TITLE, app_icon,
+    EDITOR_TITLE, OVERLAY_TITLE, app_icon,
     config::{self, Config, Look, Rgba, Style, THEMES},
     layout::{self, Key, MAX_SPAN, MIN_SPAN},
     wide,
@@ -40,7 +40,7 @@ const ACCENT_FILL: Color32 = Color32::from_rgb(0xA8, 0x41, 0x2B);
 
 fn main() -> eframe::Result {
     let take_turn = || unsafe {
-        let mutex = CreateMutexW(std::ptr::null(), 0, wide("Local\\overkey-editor").as_ptr());
+        let mutex = CreateMutexW(std::ptr::null(), 0, wide(format!("Local\\{OVERLAY_TITLE}-editor")).as_ptr());
         let taken = mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS;
         if taken && !mutex.is_null() {
             CloseHandle(mutex);

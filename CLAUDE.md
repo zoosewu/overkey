@@ -2,6 +2,7 @@
 
 - overlay（`src/main.rs`）要輕量：不連網、不載入 UI 框架。更新與「關於」都放在設定視窗（`src/editor/`）。
 - overlay 視窗的標題與類別名稱是 `overkey`，OBS 的來源靠它認視窗，不能改。
+- `target\release` 是使用者平常用的正式版（設定與版面也在那裡，不要 `cargo clean`）；測試用 debug 建置（`cargo build`，在 `target\debug`），名稱與設定都分開，可以同時執行。
 - 介面改了就重新產生截圖：`OVERKEY_DOCS=1 cargo test --bin overkey-editor`（會連網讀取專案清單）。
 - 發布的 zip 新增會隨版本更新的檔案時，也要加進 `src/editor/install.rs` 的 `FILES`。
 
