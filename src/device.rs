@@ -32,6 +32,8 @@ pub struct Region {
 
 pub enum Shape {
     Path(&'static str),
+    /// 長寬比例改變時只拉長直線的部分。
+    Mouse(&'static str),
     /// 圓心與半徑。
     Circle(f32, f32, f32),
     /// 左、上、寬、高、圓角半徑。
@@ -52,6 +54,55 @@ pub enum Role {
     Stick(u16, usize),
 }
 
+/// 把外形裡 `extent` 的範圍放進 `target`。
+pub struct Place {
+    target: Rect,
+    extent: [f32; 4],
+    /// 外形座標的一單位圓角畫成幾個像素。
+    corner: f32,
+    is_mouse: bool,
+}
+
+impl Place {
+    fn scale(&self) -> [f32; 2] {
+        [self.target.width() / self.extent[2], self.target.height() / self.extent[3]]
+    }
+
+    fn even(&self) -> f32 {
+        let [x, y] = self.scale();
+        x.min(y)
+    }
+
+    fn stretch(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let [sx, sy] = self.scale();
+        [self.target.x() + (x - self.extent[0]) * sx, self.target.y() + (y - self.extent[1]) * sy]
+    }
+
+    /// 等比例放大，多出來的長度加在滑鼠的直線上，曲線只移動位置。
+    fn extend(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        /// 滾輪和它周圍的弧線維持在中間。
+        const NOTCH_BOTTOM: f32 = 33.0;
+        const MIDDLE: f32 = 37.0;
+        let across = match x {
+            _ if y > NOTCH_BOTTOM => f32::from(x > MIDDLE),
+            ..=25.0 => 0.0,
+            ..45.0 => 0.5,
+            _ => 1.0,
+        };
+        let down = match y {
+            ..=19.0 => 0.0,
+            ..=NOTCH_BOTTOM => 0.5,
+            _ => 1.0,
+        };
+        let even = self.even();
+        let [left, top, w, h] = self.extent;
+        [
+            self.target.x() + (x - left) * even + (self.target.width() - w * even) * across,
+            self.target.y() + (y - top) * even + (self.target.height() - h * even) * down,
+        ]
+    }
+}
+
 /// 一支搖桿有幾個類比軸：左右搖桿的 x、y，再來是左右扳機。
 pub const AXES: usize = 6;
 const LEFT_TRIGGER: usize = 4;
@@ -66,11 +117,29 @@ impl Region {
         self
     }
 
-    pub fn path(&self) -> Path {
+    fn path(&self) -> Path {
         match self.shape {
-            Shape::Path(data) => parse(data),
+            Shape::Path(data) | Shape::Mouse(data) => parse(data, |p| p),
             Shape::Circle(x, y, r) => PathBuilder::from_circle(x, y, r).expect("內建路徑"),
             Shape::Round(x, y, w, h, r) => rounded(x, y, w, h, r),
+        }
+    }
+
+    /// 放進 `place` 後的外形。長寬比例改變時，圓形仍是圓形，圓角不會歪。
+    pub fn placed(&self, place: &Place) -> Path {
+        match self.shape {
+            Shape::Path(data) => parse(data, |p| place.stretch(p)),
+            Shape::Mouse(data) => parse(data, |p| place.extend(p)),
+            Shape::Circle(x, y, r) => {
+                let [x, y] = place.stretch([x, y]);
+                PathBuilder::from_circle(x, y, r * place.even()).expect("內建路徑")
+            }
+            Shape::Round(x, y, w, h, r) => {
+                let map = |p| if place.is_mouse { place.extend(p) } else { place.stretch(p) };
+                let ([x, y], [right, bottom]) = (map([x, y]), map([x + w, y + h]));
+                let (w, h) = (right - x, bottom - y);
+                rounded(x, y, w, h, (r * place.corner).min(w / 2.0).min(h / 2.0))
+            }
         }
     }
 
@@ -100,15 +169,21 @@ impl Device {
         Some([all.x(), all.y(), all.width(), all.height()])
     }
 
-    /// 外形填滿 (0, 0) 到 (1, 1) 時，這個位置上看得到的是哪個部位。
-    pub fn region_at(&self, hidden: u32, [x, y]: [f32; 2]) -> Option<usize> {
-        let [left, top, w, h] = self.extent(hidden)?;
+    /// `corner` 是圓角相對於原本大小的倍率，`key` 是沒有縮放時一顆標準鍵的像素。
+    pub fn place(&self, hidden: u32, target: Rect, corner: f32, key: f32) -> Option<Place> {
+        let corner = self.unit[0].min(self.unit[1]) * key * corner;
+        Some(Place { target, extent: self.extent(hidden)?, corner, is_mouse: self.code == keys::MOUSE })
+    }
+
+    /// 外形畫成 `size` 這麼大時，這個位置上看得到的是哪個部位。
+    pub fn region_at(&self, hidden: u32, [x, y]: [f32; 2], [w, h]: [f32; 2]) -> Option<usize> {
+        let place = self.place(hidden, Rect::from_xywh(0.0, 0.0, w, h)?, 1.0, h / self.extent(hidden)?[3] / self.unit[1])?;
         // 只畫那一點，看有沒有塗到。
-        let shift = Transform::from_translate(0.5 - left - x * w, 0.5 - top - y * h);
+        let shift = Transform::from_translate(0.5 - x, 0.5 - y);
         let covers = |region: &Region| {
             let mut dot = Pixmap::new(1, 1).expect("大小不是 0");
             let paint = Paint { anti_alias: false, ..Paint::default() };
-            dot.fill_path(&region.path(), &paint, FillRule::Winding, shift, None);
+            dot.fill_path(&region.placed(&place), &paint, FillRule::Winding, shift, None);
             dot.pixels()[0].alpha() != 0
         };
         (0..self.regions.len()).rev().find(|&i| hidden & 1 << i == 0 && covers(&self.regions[i]))
@@ -119,12 +194,6 @@ impl Device {
         let [_, _, w, h] = self.extent(0).expect("至少有一個部位");
         [w * self.unit[0], h * self.unit[1]]
     }
-}
-
-/// 把外形裡 `extent` 的範圍對應到指定的像素範圍。
-pub fn transform(target: Rect, [x, y, w, h]: [f32; 4]) -> Transform {
-    let (sx, sy) = (target.width() / w, target.height() / h);
-    Transform::from_row(sx, 0.0, 0.0, sy, target.x() - x * sx, target.y() - y * sy)
 }
 
 fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
@@ -146,7 +215,7 @@ fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
 }
 
 /// 只處理用到的絕對座標指令 M、L、Q、C；每個外形都是封閉的。
-fn parse(data: &str) -> Path {
+fn parse(data: &str, map: impl Fn([f32; 2]) -> [f32; 2]) -> Path {
     let mut builder = PathBuilder::new();
     let mut command = 'M';
     let mut numbers = Vec::new();
@@ -159,11 +228,13 @@ fn parse(data: &str) -> Path {
             _ => token,
         };
         numbers.push(number.parse::<f32>().expect("內建路徑的數字"));
-        match (command, &numbers[..]) {
-            ('M', &[x, y]) => builder.move_to(x, y),
-            ('L', &[x, y]) => builder.line_to(x, y),
-            ('Q', &[x1, y1, x, y]) => builder.quad_to(x1, y1, x, y),
-            ('C', &[x1, y1, x2, y2, x, y]) => builder.cubic_to(x1, y1, x2, y2, x, y),
+        let points: Vec<[f32; 2]> = numbers.as_chunks().0.iter().map(|&p| map(p)).collect();
+        match (command, &points[..]) {
+            _ if numbers.len() % 2 != 0 => continue,
+            ('M', &[[x, y]]) => builder.move_to(x, y),
+            ('L', &[[x, y]]) => builder.line_to(x, y),
+            ('Q', &[[x1, y1], [x, y]]) => builder.quad_to(x1, y1, x, y),
+            ('C', &[[x1, y1], [x2, y2], [x, y]]) => builder.cubic_to(x1, y1, x2, y2, x, y),
             _ => continue,
         }
         numbers.clear();
@@ -173,7 +244,7 @@ fn parse(data: &str) -> Path {
 }
 
 use Role::{Base, Button, Plain, Stick, Trigger, Wheel};
-use Shape::{Circle, Path as Outline, Round};
+use Shape::{Circle, Mouse, Path as Outline, Round};
 
 pub static DEVICES: [Device; 4] = [
     Device { name: "Mouse", code: keys::MOUSE, label: "滑鼠", unit: [4.0 / 45.0, 5.0 / 44.0], regions: &MOUSE },
@@ -184,12 +255,12 @@ pub static DEVICES: [Device; 4] = [
 
 #[rustfmt::skip]
 static MOUSE: [Region; 6] = [
-    region("Left", "左鍵", "", Outline("M25 10 L35 10 35 13.35 Q33.75 13.75 32.75 14.75 31 16.5 31 19 L31 25 20 25 20 15 Q20 11.75 22.15 10.6 23.25 10 25 10"), Button(keys::MOUSE_LEFT)).at([20.0, 10.0, 12.0, 16.0]),
-    region("Right", "右鍵", "", Outline("M39 10 L49 10 Q50.75 10 51.9 10.6 54 11.75 54 15 L54 25 43 25 43 19 Q43 16.5 41.25 14.75 40.25 13.75 39 13.35 L39 10"), Button(keys::MOUSE_RIGHT)).at([42.0, 10.0, 12.0, 16.0]),
-    region("Wheel", "滾輪", "", Outline("M34.9 16.9 Q35.75 16 37 16 38.25 16 39.15 16.9 40 17.75 40 19 L40 27 39.85 28 39.15 29.15 Q38.25 30 37 30 35.75 30 34.9 29.15 34.4 28.65 34.2 28 L34 27 34 19 Q34 17.75 34.9 16.9"), Wheel([keys::MOUSE_MIDDLE, keys::WHEEL_UP, keys::WHEEL_DOWN])).at([32.5, 10.0, 9.0, 16.0]),
-    region("Palm", "外殼", "", Outline("M20 28 L31.1 28 Q31.35 29.85 32.75 31.25 34.5 33 37 33 39.5 33 41.25 31.25 42.65 29.85 42.95 28 L54 28 54 37.5 Q53.8 44.25 49 49 44.25 53.8 37.5 54 L36.5 54 Q29.75 53.8 24.95 49 20.2 44.25 20 37.5 L20 28"), Plain).at([20.0, 27.0, 34.0, 27.0]),
-    region("Forward", "前側鍵", "", Outline("M11 10 L15 10 Q17 10 17 12 L17 23 Q17 25 15 25 L11 25 Q9 25 9 23 L9 12 Q9 10 11 10"), Button(keys::MOUSE_5)).at([9.0, 10.0, 10.0, 16.0]),
-    region("Back", "後側鍵", "", Outline("M11 28 L15 28 Q17 28 17 30 L17 41 Q17 43 15 43 L11 43 Q9 43 9 41 L9 30 Q9 28 11 28"), Button(keys::MOUSE_4)).at([9.0, 27.0, 10.0, 16.0]),
+    region("Left", "左鍵", "", Mouse("M25 10 L35 10 35 13.35 Q33.75 13.75 32.75 14.75 31 16.5 31 19 L31 25 20 25 20 15 Q20 11.75 22.15 10.6 23.25 10 25 10"), Button(keys::MOUSE_LEFT)).at([20.0, 10.0, 12.0, 16.0]),
+    region("Right", "右鍵", "", Mouse("M39 10 L49 10 Q50.75 10 51.9 10.6 54 11.75 54 15 L54 25 43 25 43 19 Q43 16.5 41.25 14.75 40.25 13.75 39 13.35 L39 10"), Button(keys::MOUSE_RIGHT)).at([42.0, 10.0, 12.0, 16.0]),
+    region("Wheel", "滾輪", "", Mouse("M34.9 16.9 Q35.75 16 37 16 38.25 16 39.15 16.9 40 17.75 40 19 L40 27 39.85 28 39.15 29.15 Q38.25 30 37 30 35.75 30 34.9 29.15 34.4 28.65 34.2 28 L34 27 34 19 Q34 17.75 34.9 16.9"), Wheel([keys::MOUSE_MIDDLE, keys::WHEEL_UP, keys::WHEEL_DOWN])).at([32.5, 10.0, 9.0, 16.0]),
+    region("Palm", "外殼", "", Mouse("M20 28 L31.1 28 Q31.35 29.85 32.75 31.25 34.5 33 37 33 39.5 33 41.25 31.25 42.65 29.85 42.95 28 L54 28 54 37.5 Q53.8 44.25 49 49 44.25 53.8 37.5 54 L36.5 54 Q29.75 53.8 24.95 49 20.2 44.25 20 37.5 L20 28"), Plain).at([20.0, 27.0, 34.0, 27.0]),
+    region("Forward", "前側鍵", "", Round(9.0, 10.0, 8.0, 15.0, 2.0), Button(keys::MOUSE_5)).at([9.0, 10.0, 10.0, 16.0]),
+    region("Back", "後側鍵", "", Round(9.0, 28.0, 8.0, 15.0, 2.0), Button(keys::MOUSE_4)).at([9.0, 27.0, 10.0, 16.0]),
 ];
 
 /// 外殼佔滿整支搖桿，設定視窗裡改用下緣中間的空位。
@@ -295,11 +366,32 @@ mod tests {
             for (i, region) in device.regions.iter().enumerate().filter(|(_, r)| !matches!(r.role, Base)) {
                 let b = region.path().bounds();
                 let center = [(b.left() + b.right()) / 2.0, (b.top() + b.bottom()) / 2.0];
-                let point = [(center[0] - left) / w, (center[1] - top) / h];
-                assert_eq!(device.region_at(0, point), Some(i), "{} {}", device.name, region.name);
-                assert_ne!(device.region_at(1 << i, point), Some(i));
+                let point = [center[0] - left, center[1] - top];
+                assert_eq!(device.region_at(0, point, [w, h]), Some(i), "{} {}", device.name, region.name);
+                assert_ne!(device.region_at(1 << i, point, [w, h]), Some(i));
             }
-            assert_eq!(device.region_at(0, [0.0, 0.0]), None, "角落是空的");
+            assert_eq!(device.region_at(0, [0.0, 0.0], [w, h]), None, "角落是空的");
+        }
+    }
+
+    #[test]
+    fn stretching_keeps_curves_round() {
+        let square = |path: &Path| path.bounds().width() / path.bounds().height();
+        for device in &DEVICES {
+            let [_, _, w, h] = device.extent(0).unwrap();
+            for [x, y] in [[1.0, 1.0], [2.0, 1.0], [1.0, 2.0]] {
+                let target = Rect::from_xywh(0.0, 0.0, w * x, h * y).unwrap();
+                let place = device.place(0, target, 1.0, 1.0 / device.unit[0]).unwrap();
+                let (mut right, mut bottom) = (0.0_f32, 0.0_f32);
+                for region in device.regions {
+                    let path = region.placed(&place);
+                    (right, bottom) = (right.max(path.bounds().right()), bottom.max(path.bounds().bottom()));
+                    if let Circle(..) = region.shape {
+                        assert!((square(&path) - 1.0).abs() < 0.01, "{} {}", device.name, region.name);
+                    }
+                }
+                assert!((right - w * x).abs() < 0.1 && (bottom - h * y).abs() < 0.1, "{} 填滿範圍", device.name);
+            }
         }
     }
 

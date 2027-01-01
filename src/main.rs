@@ -156,7 +156,7 @@ impl Drop for Frame {
 impl App {
     fn new(hwnd: HWND, resizer: HWND, config: Config) -> Self {
         let keys = config.keys();
-        let sheet = render::draw(&keys, &config.look, config.key_size);
+        let sheet = render::draw(&keys, &config.look, config.key_size, config::KEY_SIZE);
         let frame = Frame::new(&sheet.idle);
         Self {
             hwnd,
@@ -183,7 +183,7 @@ impl App {
 
     /// 重新繪製整張圖，保留目前按著的鍵。
     fn redraw(&mut self) {
-        self.sheet = render::draw(&self.keys, &self.config.look, self.config.key_size);
+        self.sheet = render::draw(&self.keys, &self.config.look, self.config.key_size, config::KEY_SIZE);
         self.frame = Frame::new(&self.sheet.idle);
         let state = State { is_down: &|c| self.pressed.contains(&c), axis: &|a| self.axes[a] };
         for cell in &self.sheet.cells {

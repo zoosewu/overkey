@@ -258,6 +258,23 @@ fn arranging_and_groups() {
     assert_eq!(count(&app, "W"), 1);
     shot(&mut app, "numpad");
 
+    // 按住滑過去，整排切換成和第一顆一樣；只算一次操作。
+    let center = |app: &App, name: &str| app.get_by_label(name).rect().center();
+    let (from, to) = (center(&app, "F1"), center(&app, "F12"));
+    drag(&mut app, from, to);
+    assert!((1..=12).all(|n| count(&app, &format!("F{n}")) == 1));
+    shot(&mut app, "swept");
+    app.key_press_modifiers(Modifiers::COMMAND, Shortcut::Z);
+    run(&mut app);
+    assert!((1..=12).all(|n| count(&app, &format!("F{n}")) == 0), "一次復原");
+    click(&mut app, "重做");
+    drag(&mut app, to, from);
+    assert!((1..=12).all(|n| count(&app, &format!("F{n}")) == 0), "從亮著的開始就是關掉");
+    drag(&mut app, from, from);
+    assert_eq!(count(&app, "F1"), 1, "滑鼠點一下只切換一次");
+    drag(&mut app, from, from);
+    assert_eq!(count(&app, "F1"), 0);
+
     // 滑鼠選擇要顯示的按鈕。
     click(&mut app, "＋ 加入");
     click(&mut app, "滑鼠");

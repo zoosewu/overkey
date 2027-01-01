@@ -172,8 +172,9 @@ impl Canvas {
         let (response, painter, view) = self.begin(ui, keys);
         let under = response.hover_pos().and_then(|p| {
             let index = keys.iter().rposition(|k| view.rect(k).contains(p))?;
-            let at = (p - view.rect(&keys[index]).min) / view.rect(&keys[index]).size();
-            let part = keys[index].device().map_or(Some(0), |d| d.region_at(keys[index].hidden, at.into()))?;
+            let frame = view.rect(&keys[index]);
+            let (at, size) = ((p - frame.min).into(), frame.size().into());
+            let part = keys[index].device().map_or(Some(0), |d| d.region_at(keys[index].hidden, at, size))?;
             Some((index, part))
         });
         if let Some((index, part)) = under {
@@ -333,7 +334,7 @@ impl Canvas {
         let wanted = Drawn { keys, look: look.clone(), unit, selected: selected.clone() };
 
         if self.texture.as_ref().is_none_or(|(_, drawn)| *drawn != wanted) {
-            let sheet = render::draw(&wanted.keys, &wanted.look, [unit; 2]);
+            let sheet = render::draw(&wanted.keys, &wanted.look, [unit; 2], unit);
             let mut pixels = sheet.idle.pixels.clone();
             for (i, cell) in sheet.cells.iter().enumerate() {
                 let state = State { is_down: &|_| selected.contains(&i), axis: &|_| 0.0 };

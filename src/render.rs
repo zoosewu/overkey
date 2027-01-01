@@ -1,8 +1,8 @@
 //! 把版面畫成像素。只在版面或外觀改變時執行；按鍵時只複製畫好的區塊。
 
 use crate::{
-    config::{Look, Rgba, Style},
-    device::{self, AXES, Device, Role},
+    config::{self, Look, Rgba, Style},
+    device::{AXES, Device, Role},
     keys::PAD_CODES,
     layout::Key,
 };
@@ -210,8 +210,9 @@ fn over_premultiplied(bottom: u32, top: u32) -> u32 {
     }
 }
 
-/// `keys` 的座標必須從 0 開始（見 `layout::normalize`）；`key_size` 是一顆標準鍵的像素寬高。
-pub fn draw(keys: &[Key], look: &Look, key_size: [u32; 2]) -> Sheet {
+/// `keys` 的座標必須從 0 開始（見 `layout::normalize`）；`key_size` 是一顆標準鍵的像素寬高，
+/// `base` 是沒有縮放時的邊長：文字不會比那時小，圓角維持那時的大小。
+pub fn draw(keys: &[Key], look: &Look, key_size: [u32; 2], base: u32) -> Sheet {
     let extent = |far: &dyn Fn(&Key) -> f32| keys.iter().map(far).fold(1.0, f32::max);
     let unit = [
         (key_size[0] as f32).min(MAX_SIDE / extent(&|k| k.x + k.w)),
@@ -231,18 +232,33 @@ pub fn draw(keys: &[Key], look: &Look, key_size: [u32; 2]) -> Sheet {
 
     let mut cells = Vec::with_capacity(keys.len());
     for (key, rect) in keys.iter().zip(rects) {
-        // 文字、圓角與線條看短邊，拉寬或拉高時不會變形。
+        // 文字與線條看短邊，拉寬或拉高時不會變形。
         let unit = (unit[0] * key.scale[0]).min(unit[1] * key.scale[1]);
+        let size = Size { unit, base: base as f32 };
         let cell = if let Some(device) = key.device() {
-            draw_device(&mut idle, &mut pressed, rect, device, key, look, unit)
+            draw_device(&mut idle, &mut pressed, rect, device, key, look, size)
         } else {
-            draw_key(&mut idle, &mut pressed, rect, key, look, unit);
+            draw_key(&mut idle, &mut pressed, rect, key, look, size);
             let part = |code| Part { rect, mask: None, lit_by: Lit::Code(code) };
             Cell { rect, parts: key.code.map(part).into_iter().collect(), caps: Vec::new() }
         };
         cells.push(cell);
     }
     Sheet { idle, pressed, cells }
+}
+
+/// 一顆標準鍵的像素：`unit` 是縮放後的短邊，`base` 是沒有縮放時的邊長。
+#[derive(Clone, Copy)]
+struct Size {
+    unit: f32,
+    base: f32,
+}
+
+impl Size {
+    /// 縮小時文字維持原本的大小，倍率以縮放後的大小為準。
+    fn text(self) -> f32 {
+        (self.base / self.unit).max(1.0)
+    }
 }
 
 /// 0–1、未預乘的 [r, g, b, a]。
@@ -293,10 +309,11 @@ impl Shape {
     }
 }
 
-fn draw_key(idle: &mut Image, pressed: &mut Image, rect: Rect, key: &Key, look: &Look, unit: f32) {
+fn draw_key(idle: &mut Image, pressed: &mut Image, rect: Rect, key: &Key, look: &Look, size: Size) {
+    let unit = size.unit;
     let gap = (unit * 0.03).max(1.0);
     let (w, h) = (rect.w as f32, rect.h as f32);
-    let outer = Shape([gap, gap, w - gap, h - gap, unit * 0.15]);
+    let outer = Shape([gap, gap, w - gap, h - gap, look.corner as f32 / config::KEY_SIZE as f32 * size.base]);
     let c = &look.colors;
     let (fill, ink) = look.idle(key.paint(0));
 
@@ -318,9 +335,9 @@ fn draw_key(idle: &mut Image, pressed: &mut Image, rect: Rect, key: &Key, look: 
             Style::Outline if is_pressed => fill,
             Style::Outline => ink,
         };
-        let [_, top, _, bottom, _] = face.0;
+        let [left, top, right, bottom, _] = face.0;
         let center = (top + bottom) / 2.0;
-        let text = text_mask(&key.label, rect.w, rect.h, center, unit);
+        let text = text_mask(&key.label, rect.w, rect.h, center, unit * size.text(), [right - left, bottom - top]);
         for y in 0..rect.h {
             let surface = if look.style == Style::Keycap {
                 let t = ((y as f32 - top) / (bottom - top).max(1.0)).clamp(0.0, 1.0);
@@ -344,14 +361,15 @@ fn draw_device(
     device: &Device,
     key: &Key,
     look: &Look,
-    unit: f32,
+    size: Size,
 ) -> Cell {
+    let unit = size.unit;
     let mut cell = Cell { rect, parts: Vec::new(), caps: Vec::new() };
     let gap = (unit * 0.03).max(1.0) + line_width(unit) / 2.0;
     let (x, y) = (rect.x as f32, rect.y as f32);
     let target = tiny_skia::Rect::from_ltrb(x + gap, y + gap, x + rect.w as f32 - gap, y + rect.h as f32 - gap);
-    let (Some(target), Some(extent)) = (target, device.extent(key.hidden)) else { return cell };
-    let transform = device::transform(target, extent);
+    let corner = look.corner as f32 / config::CORNER as f32;
+    let Some(place) = target.and_then(|t| device.place(key.hidden, t, corner, size.base)) else { return cell };
     let axis = |index: usize| axis(PAD_CODES.iter().position(|c| *c == device.code).unwrap_or_default(), index);
     let c = &look.colors;
     // 搖桿的按鍵疊在外殼上，外殼深一點才分得出來。
@@ -359,9 +377,9 @@ fn draw_device(
 
     for (i, region) in device.regions.iter().enumerate().filter(|(i, _)| key.hidden & 1 << i == 0) {
         // 先換算成像素座標再描邊，長寬比例改變時線條粗細仍一致。
-        let path = region.path().transform(transform).expect("內建路徑可縮放");
+        let path = region.placed(&place);
         let area = pixel_bounds(&path, unit).overlap(rect);
-        let layer = Layer { path: &path, area, glyph: region.glyph, look, unit };
+        let layer = Layer { path: &path, area, glyph: region.glyph, look, unit, text: size.text() };
         let (fill, ink) = look.idle(key.paint(i));
         let idle_paint = Ink { fill: color(fill), ink: color(ink), pressed: false };
         let lit_paint = Ink { fill: color(c.pressed_key), ink: color(c.pressed_text), pressed: true };
@@ -454,6 +472,8 @@ struct Layer<'a> {
     glyph: &'a str,
     look: &'a Look,
     unit: f32,
+    /// 文字要放大幾倍才和沒有縮放時一樣大。
+    text: f32,
 }
 
 impl Layer<'_> {
@@ -502,7 +522,10 @@ impl Layer<'_> {
         let center = (bounds.top() + bounds.bottom()) / 2.0 - self.area.y as f32
             + if self.look.style == Style::Keycap { travel - depth * 0.0475 } else { 0.0 };
         // 字級隨部位的高度，不隨整支搖桿的大小。
-        let text = text_mask(self.glyph, self.area.w, self.area.h, center, bounds.height().min(bounds.width()) * 1.5);
+        let letter = bounds.height().min(bounds.width()) * 1.5 * self.text;
+        // 圓形按鈕的四角沒有空間。
+        let room = [bounds.width() * 0.85, bounds.height() * 0.85];
+        let text = text_mask(self.glyph, self.area.w, self.area.h, center, letter, room);
         let mut touched = vec![false; body.len()];
         let width = self.area.w;
         self.each_pixel(image, origin, |i, pixel| {
@@ -567,8 +590,8 @@ fn overlap(mut a: Vec<f32>, b: &[f32]) -> Vec<f32> {
     a
 }
 
-/// 單行文字的覆蓋率，水平置中、垂直以 `center` 為中心；太寬時縮小字級直到放得下。
-fn text_mask(label: &str, w: usize, h: usize, center: f32, unit: f32) -> Vec<f32> {
+/// 單行文字的覆蓋率，水平置中、垂直以 `center` 為中心；放不進 `room`（寬、高）時才縮小字級。
+fn text_mask(label: &str, w: usize, h: usize, center: f32, unit: f32, room: [f32; 2]) -> Vec<f32> {
     let text: Vec<u16> = label.encode_utf16().collect();
     if text.is_empty() || w == 0 || h == 0 {
         return vec![0.0; w * h];
@@ -576,9 +599,12 @@ fn text_mask(label: &str, w: usize, h: usize, center: f32, unit: f32) -> Vec<f32
     let len = text.len() as i32;
     let scale = TEXT_SCALE as f32;
     let (bw, bh) = (w as i32 * TEXT_SCALE, h as i32 * TEXT_SCALE);
-    let room = ((w as f32 - unit * 0.24) * scale).max(1.0);
+    // 大寫字母的高度相對於字級；貼著邊也沒關係，只留反鋸齒的空間。
+    const CAP_HEIGHT: f32 = 0.72;
+    let room = room.map(|r| ((r - 2.0) * scale).max(1.0));
     // 單一字元是主角，字級比 Shift 這類文字大。
     let size = unit * scale * if label.chars().count() == 1 { 0.40 } else { 0.25 };
+    let size = size.min(room[1] / CAP_HEIGHT);
 
     unsafe {
         let dc = CreateCompatibleDC(null_mut());
@@ -595,8 +621,8 @@ fn text_mask(label: &str, w: usize, h: usize, center: f32, unit: f32) -> Vec<f32
         };
         let mut font = make_font(size);
         let (old_font, mut extent) = measure(font);
-        if extent.cx as f32 > room {
-            let smaller = make_font(size * room / extent.cx as f32);
+        if extent.cx as f32 > room[0] {
+            let smaller = make_font(size * room[0] / extent.cx as f32);
             extent = measure(smaller).1;
             DeleteObject(font);
             font = smaller;
@@ -690,7 +716,7 @@ mod tests {
         for (style, ..) in Style::ALL {
             let mut look = look(style);
             look.colors.key = Rgba(0x18181B80);
-            let sheet = draw(&layout::parse("W _ Space:2\nMouse:2x2"), &look, SIZE);
+            let sheet = draw(&layout::parse("W _ Space:2\nMouse:2x2"), &look, SIZE, 64);
             assert_eq!((sheet.idle.width, sheet.idle.height), (256, 192));
             assert_eq!(sheet.idle.pixels[32 * 256 + 96], 0, "空位要完全透明");
             assert_eq!(sheet.idle.pixels[0], 0, "圓角外要完全透明");
@@ -706,7 +732,7 @@ mod tests {
     fn paint_changes_only_the_idle_look_of_that_part() {
         for (style, ..) in Style::ALL {
             let look = look(style);
-            let [plain, painted] = ["W S:1\nMouse:4x5", "W#1 S:1\nMouse#2Left:4x5"].map(|t| draw(&layout::parse(t), &look, SIZE));
+            let [plain, painted] = ["W S:1\nMouse:4x5", "W#1 S:1\nMouse#2Left:4x5"].map(|t| draw(&layout::parse(t), &look, SIZE, 64));
             assert!(plain.pressed.pixels == painted.pressed.pixels, "按下的顏色共用");
             let changed = |cell: usize| {
                 let r = painted.cells[cell].rect;
@@ -723,7 +749,7 @@ mod tests {
     fn mouse_parts_light_up_separately_in_every_style() {
         let mut idles = Vec::new();
         for (style, ..) in Style::ALL {
-            let sheet = draw(&layout::parse("Mouse:4x5"), &look(style), SIZE);
+            let sheet = draw(&layout::parse("Mouse:4x5"), &look(style), SIZE, 64);
             let lit = |codes: &[u16]| lit(&sheet, codes, &[]);
             assert_eq!(lit(&[]), 0);
             let (up, down, middle) = (lit(&[keys::WHEEL_UP]), lit(&[keys::WHEEL_DOWN]), lit(&[keys::MOUSE_MIDDLE]));
@@ -740,7 +766,7 @@ mod tests {
     fn every_pad_control_is_visible() {
         for (style, ..) in Style::ALL {
             for (index, (name, keys)) in layout::devices().skip(1).enumerate() {
-                let sheet = draw(&keys, &look(style), SIZE);
+                let sheet = draw(&keys, &look(style), SIZE, 64);
                 for code in pad::SOUTH..=pad::GUIDE {
                     assert!(lit(&sheet, &[PAD_CODES[index] + code], &[]) > 20, "{name} {code}");
                 }
@@ -768,7 +794,7 @@ mod tests {
             for (_, device) in layout::devices().skip(1) {
                 layout::add_group(&mut keys, device);
             }
-            let sheet = draw(&keys, &look(style), SIZE);
+            let sheet = draw(&keys, &look(style), SIZE, 64);
             let mut pixels = sheet.idle.pixels.clone();
             for (pad, cell) in sheet.cells.iter().enumerate() {
                 let down = [pad::SOUTH, pad::LB, pad::UP, pad::RS].map(|c| PAD_CODES[pad] + c);
@@ -786,10 +812,33 @@ mod tests {
         }
     }
 
+    /// 設定環境變數 `OVERKEY_SHOTS` 時存下縮小、拉寬、拉高的樣子，供人檢視。
+    #[test]
+    fn scaling_shots() {
+        let Some(folder) = std::env::var_os("OVERKEY_SHOTS") else { return };
+        for (name, layout, size, corner) in [
+            ("left_half", 0, [32, 32], 10),
+            ("left_wide", 0, [96, 48], 10),
+            ("left_tall", 0, [40, 80], 20),
+            ("left_square", 0, [64, 64], 0),
+            ("pad_half", 2, [32, 32], 10),
+            ("pad_wide", 2, [96, 48], 10),
+        ] {
+            let look = Look { corner, ..look(Style::Outline) };
+            let sheet = draw(&layout::parse(layout::BUILT_IN[layout].2), &look, size, 64);
+            let mut image = Pixmap::new(sheet.idle.width as u32, sheet.idle.height as u32).unwrap();
+            for (to, from) in image.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(&sheet.idle.pixels) {
+                let [b, g, r, a] = from.to_le_bytes();
+                to.copy_from_slice(&[r, g, b, a]);
+            }
+            image.save_png(std::path::Path::new(&folder).join(format!("scale_{name}.png"))).unwrap();
+        }
+    }
+
     #[test]
     fn repainting_only_the_changed_area_matches_a_full_repaint() {
         for (index, (_, keys)) in layout::devices().skip(1).enumerate() {
-            let sheet = draw(&keys, &look(Style::Keycap), SIZE);
+            let sheet = draw(&keys, &look(Style::Keycap), SIZE, 64);
             let cell = &sheet.cells[0];
             let mut target = sheet.idle.pixels.clone();
             sheet.paint(&mut target, cell, cell.whole(), &State { is_down: &|_| false, axis: &|_| 0.0 });
@@ -819,19 +868,38 @@ mod tests {
     fn stretching_does_not_change_the_letters() {
         let ink = |size: [u32; 2]| {
             let text = Look { colors: crate::config::Colors { key: Rgba(0), ..Config::default().look.colors }, style: Style::Flat, ..Config::default().look };
-            let sheet = draw(&layout::parse("W"), &text, size);
+            let sheet = draw(&layout::parse("W"), &text, size, 64);
             sheet.idle.pixels.iter().map(|p| (p >> 24) as usize).sum::<usize>()
         };
         let normal = ink([64, 64]);
         for stretched in [[128, 64], [64, 128]] {
             assert!(ink(stretched).abs_diff(normal) * 50 < normal, "{stretched:?}");
         }
+        for shrunk in [[40, 40], [40, 64], [64, 32]] {
+            assert!(ink(shrunk).abs_diff(normal) * 50 < normal, "縮小時文字一樣大：{shrunk:?}");
+        }
+        assert!((normal / 20..normal).contains(&ink([24, 12])), "放不下時才縮小");
         assert!(ink([128, 128]) > normal * 3, "等比放大時文字跟著變大");
     }
 
     #[test]
+    fn corners_stay_the_same_when_scaling() {
+        let corner = |size: [u32; 2], corner: u32| {
+            let look = Look { corner, ..look(Style::Flat) };
+            let sheet = draw(&layout::parse("W"), &look, size, 64);
+            (0..16).flat_map(|y| (0..16).map(move |x| (x, y))).map(|(x, y)| sheet.idle.pixels[y * sheet.idle.width + x] >> 24).collect::<Vec<_>>()
+        };
+        // 間隙隨縮放改變，所以用間隙相同的大小比較。
+        let normal = corner([64, 64], 10);
+        assert_eq!(corner([128, 64], 10), normal);
+        assert_eq!(corner([64, 128], 10), normal);
+        let filled = |radius| corner([64, 64], radius).iter().sum::<u32>();
+        assert!(filled(0) > filled(10) && filled(10) > filled(32));
+    }
+
+    #[test]
     fn hidden_mouse_parts_are_not_drawn() {
-        let sheet = draw(&layout::parse("Mouse!Forward!Back!Wheel:3x5"), &look(Style::Keycap), SIZE);
+        let sheet = draw(&layout::parse("Mouse!Forward!Back!Wheel:3x5"), &look(Style::Keycap), SIZE, 64);
         let cell = &sheet.cells[0];
         assert!(cell.changed_by_code(keys::MOUSE_LEFT).is_some());
         for code in [keys::MOUSE_4, keys::MOUSE_5, keys::WHEEL_UP, keys::MOUSE_MIDDLE] {
@@ -843,7 +911,7 @@ mod tests {
 
     #[test]
     fn huge_layouts_are_scaled_down() {
-        let sheet = draw(&layout::parse("W:1x1@0,0\nS:1x1@900,0"), &look(Style::Keycap), SIZE);
+        let sheet = draw(&layout::parse("W:1x1@0,0\nS:1x1@900,0"), &look(Style::Keycap), SIZE, 64);
         assert!(sheet.idle.width as f32 <= MAX_SIDE + 1.0);
     }
 }

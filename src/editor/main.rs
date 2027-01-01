@@ -166,6 +166,8 @@ struct Editor {
     /// 正在塗的顏色，0 是恢復原色；None 時預覽用來選取與移動。
     brush: Option<usize>,
     canvas: Canvas,
+    /// 在「顯示的按鍵」上按住滑過時，要切換成顯示或隱藏，以及哪一組。
+    sweep: Option<(bool, Option<usize>)>,
     dialog: Option<Dialog>,
     /// 已經決定關閉，不再詢問。
     closing: bool,
@@ -191,6 +193,7 @@ impl Editor {
             selected: BTreeSet::new(),
             brush: None,
             canvas: Canvas::default(),
+            sweep: None,
             dialog: None,
             closing: false,
             error: None,
@@ -566,6 +569,14 @@ impl Editor {
     fn parts_panel(&mut self, ui: &mut egui::Ui) {
         const MAX_UNIT: f32 = 36.0;
         let target = self.target();
+        let (pressed, down, released) =
+            ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released()));
+        // 滑太快會跳過中間的鍵，所以看這一格走過的整段路。
+        let path = ui.input(|i| i.pointer.latest_pos().map(|to| (to - i.pointer.delta(), to)));
+        if !down && !released {
+            self.sweep = None;
+        }
+        let mut sweep = self.sweep;
         let members: Vec<Key> = self.document.keys.iter().filter(|k| Some(k.group) == target).cloned().collect();
         let [_, _, right, bottom] = layout::bounds(&*layout::BOARD).unwrap_or_default();
         let unit = (ui.available_width() / right).min(MAX_UNIT);
@@ -574,14 +585,23 @@ impl Editor {
         ui.vertical_centered(|ui| {
             // 鍵盤與滑鼠用同樣大小的範圍，切換選取時上方的預覽才不會跳動。
             let (area, _) = ui.allocate_exact_size(vec2(right, bottom) * unit, Sense::hover());
-            let toggle = |ui: &mut egui::Ui, rect: egui::Rect, name: &str, label: &str, shown: bool| {
+            let mut toggle = |ui: &mut egui::Ui, rect: egui::Rect, name: &str, label: &str, shown: bool| {
                 let button = Button::new(RichText::new(label).size(11.0)).selected(shown).truncate();
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(1.0)).id_salt(name));
                 let response = child.add_sized(rect.shrink(1.0).size(), button);
                 // 左右 Shift、兩處數字這類標籤相同的鍵，靠名稱區分。
                 response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, shown, name));
                 let response = if label == name { response } else { response.on_hover_text(name) };
-                response.clicked()
+                if pressed && response.is_pointer_button_down_on() {
+                    sweep = Some((!shown, target));
+                    return true;
+                }
+                match (sweep, path) {
+                    // 整組都關掉後會換成編輯另一組，不能接著關。
+                    (Some((show, group)), Some((from, to))) => down && group == target && shown != show && crosses(rect, from, to),
+                    // 鍵盤或螢幕閱讀器。
+                    _ => response.clicked(),
+                }
             };
             let device = members.iter().find_map(|k| Some((k.group, k.hidden, k.device()?)));
             if let Some((group, hidden, device)) = device {
@@ -598,6 +618,7 @@ impl Editor {
                         self.select_group(group);
                     }
                 }
+                self.sweep = sweep;
                 return;
             }
             for key in &*layout::BOARD {
@@ -606,6 +627,8 @@ impl Editor {
                     self.toggle_key(key);
                 }
             }
+            // 版面原本是空的，第一顆鍵才建立一組。
+            self.sweep = sweep.map(|(show, group)| (show, group.or_else(|| self.target())));
         });
     }
 
@@ -736,6 +759,10 @@ impl Editor {
             color_button(ui, "按下的按鍵顏色", &mut c.pressed_key);
             color_button(ui, "按下的文字顏色", &mut c.pressed_text);
             ui.end_row();
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label("圓角").id;
+            ui.add(egui::Slider::new(&mut look.corner, 0..=config::MAX_CORNER).suffix(" px")).labelled_by(label);
         });
 
         ui.add_space(8.0);
@@ -963,6 +990,13 @@ fn swatch(ui: &mut egui::Ui, name: &str, colors: [Rgba; 2], selected: bool) -> e
     };
     ui.painter().rect_stroke(rect.shrink(1.0), 6.0, stroke, egui::StrokeKind::Inside);
     response.on_hover_text(name)
+}
+
+/// 從 `from` 到 `to` 的路線有沒有經過 `rect`。
+fn crosses(rect: egui::Rect, from: egui::Pos2, to: egui::Pos2) -> bool {
+    const STEP: f32 = 4.0;
+    let steps = (from.distance(to) / STEP).ceil().max(1.0) as usize;
+    (0..=steps).any(|i| rect.contains(from.lerp(to, i as f32 / steps as f32)))
 }
 
 fn recycle(path: &Path) -> io::Result<()> {

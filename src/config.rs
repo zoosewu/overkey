@@ -22,6 +22,8 @@ pub struct Look {
     pub colors: Colors,
     /// 可以塗在個別按鍵上的顏色；換配色時不變。
     pub accents: [Rgba; ACCENT_COUNT],
+    /// 按鍵圓角的半徑（像素），不隨縮放改變。
+    pub corner: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,6 +103,10 @@ impl Look {
     }
 }
 
+/// 沒有縮放時一顆標準鍵的邊長（像素）。
+pub const KEY_SIZE: u32 = 64;
+pub const CORNER: u32 = 10;
+pub const MAX_CORNER: u32 = KEY_SIZE / 2;
 pub const KEY_SIZES: std::ops::RangeInclusive<u32> = 24..=200;
 
 impl Default for Config {
@@ -109,9 +115,9 @@ impl Default for Config {
             layout: "left".into(),
             topmost: false,
             hidden: false,
-            key_size: [64; 2],
+            key_size: [KEY_SIZE; 2],
             position: None,
-            look: Look { style: Style::Outline, colors: THEMES[0].1, accents: ACCENTS },
+            look: Look { style: Style::Outline, colors: THEMES[0].1, accents: ACCENTS, corner: CORNER },
         }
     }
 }
@@ -140,6 +146,7 @@ impl Config {
                     }
                 }
                 "style" => look.style = Style::ALL.iter().find(|s| s.1 == value).map_or(look.style, |s| s.0),
+                "corner" => look.corner = value.parse().map_or(look.corner, |n: u32| n.min(MAX_CORNER)),
                 "key" => color(&mut look.colors.key),
                 "text" => color(&mut look.colors.text),
                 "pressed_key" => color(&mut look.colors.pressed_key),
@@ -158,13 +165,13 @@ impl Config {
 
     fn to_text(&self) -> String {
         let (x, y) = self.position.map_or(Default::default(), |(x, y)| (x.to_string(), y.to_string()));
-        let Look { style, colors: c, accents } = &self.look;
+        let Look { style, colors: c, accents, corner } = &self.look;
         let [w, h] = self.key_size;
         let key_size = if w == h { w.to_string() } else { format!("{w}x{h}") };
         let accents: String = accents.iter().enumerate().map(|(i, a)| format!("accent{} = {:08X}\r\n", i + 1, a.0)).collect();
         format!(
             "layout = {}\r\ntopmost = {}\r\nhidden = {}\r\nx = {x}\r\ny = {y}\r\n\r\n\
-             key_size = {key_size}\r\nstyle = {}\r\n\
+             key_size = {key_size}\r\nstyle = {}\r\ncorner = {corner}\r\n\
              key = {:08X}\r\ntext = {:08X}\r\npressed_key = {:08X}\r\npressed_text = {:08X}\r\n{accents}",
             self.layout, self.topmost, self.hidden, style.id(), c.key.0, c.text.0, c.pressed_key.0, c.pressed_text.0,
         )
@@ -266,18 +273,19 @@ mod tests {
     #[test]
     fn survives_a_round_trip() {
         let mut c = Config { position: Some((-1920, 40)), topmost: true, hidden: true, key_size: [80, 48], ..Config::default() };
-        c.look = Look { style: Style::Outline, colors: colors(0x01020304, 5, 6, 7), accents: [Rgba(8), Rgba(9), Rgba(10)] };
+        c.look = Look { style: Style::Outline, colors: colors(0x01020304, 5, 6, 7), accents: [Rgba(8), Rgba(9), Rgba(10)], corner: 0 };
         assert_eq!(Config::parse(&c.to_text()), c);
         assert_eq!(Config::parse(&Config::default().to_text()), Config::default());
     }
 
     #[test]
     fn ignores_bad_values() {
-        let c = Config::parse("key_size = huge\nstyle = ?\nkey = red\ntext = #FF0000\nx = 5\naccent0 = FFFFFF\naccent2 = 00FF00\naccent9 = FFFFFF\n???");
+        let c = Config::parse("key_size = huge\ncorner = ?\nstyle = ?\nkey = red\ntext = #FF0000\nx = 5\naccent0 = FFFFFF\naccent2 = 00FF00\naccent9 = FFFFFF\n???");
         let mut expected = Config::default();
         expected.look.colors.text = Rgba(0xFF0000FF);
         expected.look.accents[1] = Rgba(0x00FF00FF);
         assert_eq!(c, expected);
+        assert_eq!(Config::parse("corner=99").look.corner, MAX_CORNER);
         assert_eq!(Config::parse("key_size=99999").key_size, [200; 2]);
         assert_eq!(Config::parse("key_size=64x").key_size, [64; 2]);
     }
