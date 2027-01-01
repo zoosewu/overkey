@@ -1,0 +1,5 @@
+` 1 2 3 4 5 _:1.5 Mouse:4x5
+Tab:1.5 Q W E R T
+Caps:1.75 A S D F G
+LShift:2.25 Z X C V B
+LCtrl:1.25 LWin:1.25 LAlt:1.25 Space:3.5
