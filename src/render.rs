@@ -379,7 +379,7 @@ fn draw_device(
         // 先換算成像素座標再描邊，長寬比例改變時線條粗細仍一致。
         let path = region.placed(&place);
         let area = pixel_bounds(&path, unit).overlap(rect);
-        let layer = Layer { path: &path, area, glyph: region.glyph, look, unit, text: size.text(), letters: region.placed_text(&place, &path), sinks: !matches!(region.role, Role::Trigger(_)) };
+        let layer = Layer { path: &path, area, glyph: region.glyph, look, unit, text: size.text(), letters: region.placed_text(&place), sinks: !matches!(region.role, Role::Trigger(_)) };
         let (fill, ink) = look.idle(key.paint(i));
         let idle_paint = Ink { fill: color(fill), ink: color(ink), pressed: false };
         let lit_paint = Ink { fill: color(c.pressed_key), ink: color(c.pressed_text), pressed: true };
@@ -403,7 +403,7 @@ fn draw_device(
                     .post_translate(center.0, center.1);
                 let cap = path.clone().transform(shrink).expect("內建路徑可縮放");
                 let cap_area = pixel_bounds(&cap, unit).overlap(rect);
-                let cap_layer = Layer { path: &cap, area: cap_area, letters: cap.bounds(), ..layer };
+                let cap_layer = Layer { path: &cap, area: cap_area, ..layer };
                 let sprite = |ink| {
                     let mut image = Image::new(cap_area.w, cap_area.h);
                     cap_layer.draw(&mut image, [cap_area.x, cap_area.y], ink);
@@ -474,8 +474,8 @@ struct Layer<'a> {
     unit: f32,
     /// 文字要放大幾倍才和沒有縮放時一樣大。
     text: f32,
-    /// 文字的範圍。
-    letters: tiny_skia::Rect,
+    /// 放得下文字的範圍與字級的基準；沒有指定時依外形決定。
+    letters: Option<(tiny_skia::Rect, f32)>,
     /// 按下時頂面是否下沉。扳機依深度填色，下沉的話兩半會對不上。
     sinks: bool,
 }
@@ -523,14 +523,17 @@ impl Layer<'_> {
             Style::Flat => (shape.fill(0.0), Vec::new()),
             Style::Outline => (shape.fill(0.0), shape.stroke(line_width(self.unit), 0.0)),
         };
-        let letters = self.letters;
+        // 圓形按鈕的四角沒有空間。
+        let (letters, size, spare) = match self.letters {
+            Some((room, size)) => (room, size, 1.0),
+            None => (bounds, bounds.height().min(bounds.width()), 0.85),
+        };
         let middle = (letters.left() + letters.right()) / 2.0 - self.area.x as f32;
         let center = (letters.top() + letters.bottom()) / 2.0 - self.area.y as f32
             + if self.look.style == Style::Keycap { travel - depth * 0.0475 } else { 0.0 };
         // 字級隨部位的高度，不隨整支搖桿的大小。
-        let letter = letters.height().min(letters.width()) * 1.5 * self.text;
-        // 圓形按鈕的四角沒有空間。
-        let room = [letters.width() * 0.85, letters.height() * 0.85];
+        let letter = size * 1.5 * self.text;
+        let room = [letters.width() * spare, letters.height() * spare];
         let text = text_mask(self.glyph, self.area.w, self.area.h, [middle, center], letter, room);
         let mut touched = vec![false; body.len()];
         let width = self.area.w;
