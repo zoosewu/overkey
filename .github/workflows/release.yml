@@ -39,5 +39,4 @@ jobs:
     with:
       name: Overkey
       platforms: '{"windows-x86_64": "overkey-windows-x64.zip"}'
-      publish: false
     secrets: inherit
