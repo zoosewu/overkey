@@ -533,7 +533,9 @@ impl Layer<'_> {
             + if self.look.style == Style::Keycap { travel - depth * 0.0475 } else { 0.0 };
         // 字級隨部位的高度，不隨整支搖桿的大小。
         let letter = size * 1.5 * self.text;
-        let room = [letters.width() * spare, letters.height() * spare];
+        // 立體樣式的頂面比外形矮。
+        let side = if self.look.style == Style::Keycap { depth * 0.095 } else { 0.0 };
+        let room = [letters.width() * spare, letters.height() * spare - side];
         let text = text_mask(self.glyph, self.area.w, self.area.h, [middle, center], letter, room);
         let mut touched = vec![false; body.len()];
         let width = self.area.w;
@@ -552,7 +554,8 @@ impl Layer<'_> {
                 }
             }
             blend(pixel, ink, text[i]);
-            touched[i] = body[i] + face.get(i).copied().unwrap_or_default() > 0.0;
+            // 文字可能稍微超出外形，也要一起換掉。
+            touched[i] = body[i] + face.get(i).copied().unwrap_or_default() + text[i] > 0.0;
         });
         touched
     }
