@@ -73,6 +73,7 @@ fn draft_exists() -> bool {
 
 fn reset() {
     let _ = config::remove_draft();
+    Updater::forget();
     let _ = fs::remove_file(config::path());
     let _ = fs::remove_dir_all(config::layout_path("left").parent().unwrap());
 }
@@ -90,6 +91,134 @@ fn edits_reach_the_files_only_when_saved() {
     painting();
     reset();
     saving();
+    reset();
+    updating();
+    if std::env::var_os("OVERKEY_DOCS").is_some() {
+        reset();
+        documentation();
+    }
+}
+
+fn updating() {
+    let mut app = launch();
+    let ctx = app.ctx.clone();
+    let next = {
+        let (major, rest) = env!("CARGO_PKG_VERSION").split_once('.').unwrap();
+        let minor: u32 = rest.split('.').next().unwrap().parse().unwrap();
+        move |by: u32| format!("{major}.{}.0", minor + by)
+    };
+    let offer = |by: u32| format!("有新版本 v{}", next(by));
+
+    // 沒有快取又離線：不顯示其他專案；自動檢查失敗不出聲，手動的才說。
+    app.state_mut().updater.pretend_offline(&ctx, false);
+    click(&mut app, "關於");
+    assert!(app.query_by_label("作者的其他專案").is_none() && app.query_by_label("無法檢查更新").is_none());
+    app.state_mut().updater.pretend_offline(&ctx, true);
+    run(&mut app);
+    assert!(app.query_by_label("重試").is_some());
+    shot(&mut app, "about_offline");
+
+    app.state_mut().updater.load_projects(projects::tests::online);
+    app.state_mut().updater.pretend(&ctx, env!("CARGO_PKG_VERSION"));
+    run(&mut app);
+    assert!(app.query_by_label_contains("已是最新版（上次檢查：今天 ").is_some());
+    assert!(app.query_by_label("作者的其他專案").is_some());
+    shot(&mut app, "about");
+    app.key_press(Shortcut::Escape);
+    run(&mut app);
+    assert!(app.query_by_label("檢查更新").is_none());
+
+    // 次版較新時出現橫幅；「稍後」只管這次執行，「略過」管整個次版。
+    app.state_mut().updater.pretend(&ctx, &next(1));
+    run(&mut app);
+    shot(&mut app, "banner");
+    app.get_by_label(&offer(1));
+    click(&mut app, "稍後");
+    assert!(app.query_by_label(&offer(1)).is_none());
+    let mut app = launch();
+    let ctx = app.ctx.clone();
+    click(&mut app, "略過此版本");
+    assert!(app.query_by_label(&offer(1)).is_none());
+    let mut app2 = launch();
+    assert!(app2.query_by_label(&offer(1)).is_none());
+    click(&mut app2, "關於");
+    app2.get_by_label(&offer(1));
+    drop(app2);
+
+    // 切換版面不影響更新狀態。
+    app.state_mut().updater.pretend(&ctx, &next(2));
+    app.state_mut().updater.pretend_download(&ctx, Ok(0.68));
+    app.state_mut().open("full".into());
+    run(&mut app);
+    app.get_by_label(&format!("正在下載 v{}", next(2)));
+    shot(&mut app, "banner_progress");
+    app.state_mut().updater.pretend_download(&ctx, Err("簽章驗證失敗"));
+    run(&mut app);
+    shot(&mut app, "banner_failed");
+    app.get_by_label("手動下載");
+
+    // 有未存檔的修改時，重新啟動前先問。
+    app.state_mut().updater.pretend_download(&ctx, Ok(1.0));
+    run(&mut app);
+    click(&mut app, "W");
+    shot(&mut app, "banner_ready");
+    click(&mut app, "立即重新啟動");
+    assert!(matches!(app.state().dialog, Some(Dialog::Unsaved(Next::Restart))));
+    click(&mut app, "取消");
+}
+
+/// 產生 `docs/screenshots/` 的圖：`OVERKEY_DOCS=1 cargo test --bin overkey-editor`。
+fn documentation() {
+    /// 測試工具在四周留的空白。
+    const EDGE: f32 = 8.0;
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/screenshots");
+    fs::create_dir_all(&folder).unwrap();
+    let start = || {
+        let mut app = launch();
+        app.set_size(vec2(1280.0, 800.0) + vec2(EDGE, EDGE) * 2.0);
+        run(&mut app);
+        app
+    };
+    let keep = |app: &mut App, name: &str| {
+        app.event(egui::Event::PointerGone);
+        run(app);
+        let image = app.render().unwrap();
+        let edge = EDGE as u32;
+        let image = image::imageops::crop_imm(&image, edge, edge, 1280, 800).to_image();
+        image.save(folder.join(format!("{name}.png"))).unwrap();
+    };
+
+    let mut app = start();
+    let paint = |app: &mut App, color: usize, names: &[&str]| {
+        for name in names {
+            let index = saved_index(app, name);
+            app.state_mut().document.keys[index].set_paint(0, color);
+        }
+    };
+    paint(&mut app, 1, &["W", "A", "S", "D"]);
+    paint(&mut app, 2, &["Q", "E", "R"]);
+    app.state_mut().save();
+    run(&mut app);
+    keep(&mut app, "01-editor");
+
+    Config { layout: "gamepad".into(), ..Config::load() }.save().unwrap();
+    let mut app = start();
+    for name in ["PS5", "Switch Pro"] {
+        click(&mut app, "＋ 加入");
+        click(&mut app, name);
+    }
+    app.state_mut().selected.clear();
+    app.state_mut().document.look.style = Style::Flat;
+    app.state_mut().save();
+    run(&mut app);
+    keep(&mut app, "02-gamepads");
+
+    let mut app = start();
+    app.state_mut().updater.load_projects(|url| net::get(url)?.ok_or_else(|| "找不到檔案".into()));
+    let ctx = app.ctx.clone();
+    app.state_mut().updater.pretend(&ctx, env!("CARGO_PKG_VERSION"));
+    click(&mut app, "關於");
+    keep(&mut app, "03-about");
 }
 
 fn arranging_and_groups() {

@@ -1,8 +1,12 @@
 #![windows_subsystem = "windows"]
 
 mod canvas;
+mod install;
+mod net;
+mod projects;
 #[cfg(test)]
 mod tests;
+mod updater;
 
 use canvas::{Canvas, STEP};
 use eframe::egui::{self, Button, Color32, DragValue, Key as Shortcut, Modifiers, RichText, Sense, Stroke, vec2};
@@ -13,8 +17,9 @@ use overkey::{
     wide,
 };
 use std::{collections::BTreeSet, fs, io, path::Path, time::Duration};
+use updater::{Request, Updater};
 use windows_sys::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
     System::Threading::CreateMutexW,
     UI::{
         Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NO_UI, SHFILEOPSTRUCTW, SHFileOperationW},
@@ -34,9 +39,27 @@ const ACCENT: Color32 = Color32::from_rgb(0xFF, 0x81, 0x63);
 const ACCENT_FILL: Color32 = Color32::from_rgb(0xA8, 0x41, 0x2B);
 
 fn main() -> eframe::Result {
-    unsafe {
+    let take_turn = || unsafe {
         let mutex = CreateMutexW(std::ptr::null(), 0, wide("Local\\overkey-editor").as_ptr());
-        if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+        let taken = mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS;
+        if taken && !mutex.is_null() {
+            CloseHandle(mutex);
+        }
+        !taken
+    };
+    let mut first = take_turn();
+    if std::env::args().any(|arg| arg == updater::UPDATED) {
+        // 更新後由舊的設定視窗開啟，等它結束。
+        for _ in 0..100 {
+            if first {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            first = take_turn();
+        }
+    }
+    unsafe {
+        if !first {
             let window = FindWindowW(std::ptr::null(), wide(EDITOR_TITLE).as_ptr());
             if !window.is_null() {
                 ShowWindow(window, SW_RESTORE);
@@ -57,6 +80,7 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             set_up_style(&cc.egui_ctx);
             set_window_icon();
+            install::clean_up(config::dir());
             Ok(Box::new(Editor::start()))
         }),
     )
@@ -109,6 +133,8 @@ struct Document {
 enum Next {
     Stay,
     Close,
+    /// 換上新版後重新開啟。
+    Restart,
     Open(String),
 }
 
@@ -144,6 +170,7 @@ struct Editor {
     /// 已經決定關閉，不再詢問。
     closing: bool,
     error: Option<String>,
+    updater: Updater,
 }
 
 impl Editor {
@@ -167,6 +194,7 @@ impl Editor {
             dialog: None,
             closing: false,
             error: None,
+            updater: Updater::new(),
         }
     }
 
@@ -285,6 +313,11 @@ impl Editor {
                 self.closing = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            Next::Restart => {
+                if self.updater.restart() {
+                    self.finish(ctx, Next::Close);
+                }
+            }
             Next::Open(layout) => self.open(layout),
         }
     }
@@ -297,8 +330,8 @@ impl Editor {
 
     /// 以磁碟上的內容為準重新開始。
     fn reload(&mut self) {
-        let error = self.error.take();
-        *self = Self { canvas: std::mem::take(&mut self.canvas), error, ..Self::new() };
+        let Self { canvas, error, updater, .. } = std::mem::replace(self, Self::new());
+        *self = Self { canvas, error, updater, ..std::mem::replace(self, Self::new()) };
         self.update_draft();
     }
 
@@ -410,7 +443,7 @@ impl Editor {
     }
 
     fn shortcuts(&mut self, ui: &mut egui::Ui) {
-        if self.dialog.is_some() || ui.ctx().text_edit_focused() || egui::Popup::is_any_open(ui.ctx()) {
+        if self.dialog.is_some() || self.updater.about || ui.ctx().text_edit_focused() || egui::Popup::is_any_open(ui.ctx()) {
             return;
         }
         let pressed = |modifiers, key| ui.input_mut(|i| i.consume_key(modifiers, key));
@@ -521,6 +554,11 @@ impl Editor {
             if let Some(error) = self.error.as_ref().filter(|_| self.dialog.is_none()) {
                 ui.label(RichText::new(error).color(ui.visuals().error_fg_color));
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("關於").clicked() {
+                    self.updater.about = true;
+                }
+            });
         });
     }
 
@@ -588,7 +626,7 @@ impl Editor {
             Cancel,
         }
         let current = self.layouts.iter().find(|l| l.0 == self.layout).map_or(self.layout.as_str(), |l| &l.1);
-        let response = egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
+        let response = modal(ctx, "dialog").show(ctx, |ui| {
             ui.set_width(360.0);
             let (title, choices): (String, &[(&str, Answer)]) = match dialog {
                 Dialog::Unsaved(_) => (
@@ -627,7 +665,7 @@ impl Editor {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 for &(label, choice) in choices {
-                    if ui.add(Button::new(label).selected(choice == Answer::Yes)).clicked() {
+                    if (if choice == Answer::Yes { primary_button(ui, label) } else { ui.button(label) }).clicked() {
                         answer = Some(choice);
                     }
                 }
@@ -820,7 +858,7 @@ impl Editor {
             self.parts_panel(ui);
             ui.add_space(8.0);
         });
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+        let preview = egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
             let target = self.target();
             let Document { keys, look } = &mut self.document;
             match self.brush {
@@ -833,6 +871,11 @@ impl Editor {
             self.selected.clear();
         }
 
+        let banner = self.updater.banner(ui, preview.response.rect);
+        let about = self.updater.about_page(ui.ctx());
+        if let Some(Request::Restart) = banner.or(about) {
+            self.proceed(ui.ctx(), Next::Restart);
+        }
         self.show_dialog(ui.ctx());
 
         let now = ui.input(|i| i.time);
@@ -859,7 +902,12 @@ impl eframe::App for Editor {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.updater.poll(ui.ctx());
         self.show(ui);
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.updater.finish();
     }
 }
 
@@ -867,6 +915,15 @@ fn normalized(keys: &[Key]) -> Vec<Key> {
     let mut keys = keys.to_vec();
     layout::normalize(&mut keys);
     keys
+}
+
+fn modal(ctx: &egui::Context, name: &str) -> egui::Modal {
+    egui::Modal::new(egui::Id::unique(name)).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(16.0))
+}
+
+/// 畫面上的主要動作。
+fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(Button::new(label).selected(true))
 }
 
 /// 給螢幕閱讀器的名稱；用在畫面上沒有文字的控制項。

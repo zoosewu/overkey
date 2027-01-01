@@ -572,7 +572,7 @@ fn warn_if_unsaved(saved: Option<bool>) {
             MessageBoxW(
                 null_mut(),
                 w!("設定無法儲存。請把 overkey.exe 移到可以寫入的資料夾。"),
-                w!("overkey"),
+                w!("Overkey"),
                 MB_ICONWARNING,
             );
         }
@@ -612,7 +612,7 @@ fn tray(hwnd: HWND, icon: HICON, action: NOTIFY_ICON_MESSAGE) {
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = WM_TRAY;
         data.hIcon = icon;
-        for (to, from) in data.szTip.iter_mut().zip(wide("overkey")) {
+        for (to, from) in data.szTip.iter_mut().zip(wide("Overkey")) {
             *to = from;
         }
         Shell_NotifyIconW(action, &data);
