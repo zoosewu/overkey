@@ -1,0 +1,44 @@
+# 推 tag `v主.次.修補` 發布，流程見 https://github.com/zoosewu/zoo-release 的 docs/RELEASE.md
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: 版本號取自 tag
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          sed -i "0,/^version = .*/s//version = \"$version\"/" Cargo.toml
+          cargo update --workspace
+          grep -m1 '^version' Cargo.toml
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: 打包
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Compress-Archive target/release/overkey.exe, target/release/overkey-editor.exe, obs/overkey-obs.lua, LICENSE dist/overkey-windows-x64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows
+          path: dist/*
+          if-no-files-found: error
+  release:
+    needs: build
+    uses: zoosewu/zoo-release/.github/workflows/release.yml@v1
+    with:
+      name: Overkey
+      platforms: '{"windows-x86_64": "overkey-windows-x64.zip"}'
+      publish: false
+    secrets: inherit
